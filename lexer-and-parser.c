@@ -40,7 +40,7 @@ typedef struct {
 typedef enum {
     TOKEN_IDENTIFIER,
     TOKEN_NUMBER,
-    TOKEN_ASSIGN,
+    TOKEN_ASSIGNMENT,
     TOKEN_ADD,
     TOKEN_SUB,
     TOKEN_MUL,
@@ -67,19 +67,99 @@ typedef struct {
     size_t count;
 } Tokens;
 
+typedef struct {
+    Token *arr;
+    size_t count;
+} TokensView;
+
+typedef struct NodeExpression NodeExpression;
+typedef struct NodeTerm NodeTerm;
+
+typedef struct {
+    enum {
+        FACTOR_NUMBER,
+        FACTOR_IDENTIFIER,
+        FACTOR_EXPRESSION,
+    } type;
+    union {
+        const Token *number;
+        const Token *identifier;
+        const NodeExpression *expression;
+    } value;
+} NodeFactor;
+
+struct NodeTerm {
+    enum {
+        TERM_MULTIPLICATION,
+        TERM_DIVISION,
+        TERM_FACTOR,
+    } type;
+    union {
+        struct {
+            const NodeTerm *left;
+            const NodeFactor *right;
+        } multiplication;
+        struct {
+            const NodeTerm *left;
+            const NodeFactor *right;
+        } division;
+        NodeFactor *factor;
+    } value;
+};
+
+struct NodeExpression {
+    enum {
+        EXPRESSION_ADDITION,
+        EXPRESSION_SUBTRACTION,
+        EXPRESSION_TERM,
+    } type;
+    union {
+        struct {
+            const NodeExpression *left;
+            const NodeTerm *right;
+        } addition;
+        struct {
+            const NodeExpression *left;
+            const NodeTerm *right;
+        } subtraction;
+        NodeTerm *term;
+    } value;
+};
+
+typedef struct {
+    const Token *identifier;
+    const NodeExpression *expression;
+} NodeAssignment;
+
+typedef struct {
+    enum {
+        STATEMENT_EXPRESSION,
+        STATEMENT_ASSIGNMENT,
+    } type;
+    union {
+        NodeExpression *expression;
+        NodeAssignment *assignment;
+    } value;
+} NodeStatement;
+
+typedef struct NodeProgram {
+    NodeStatement statement;
+    struct NodeProgram *next;
+} NodeProgram;
+
 const char *token_type_to_cstr(TokenType token_type)
 {
     switch (token_type) {
-        case TOKEN_IDENTIFIER: return "TOKEN_IDENTIFIER";
-        case TOKEN_NUMBER:     return "TOKEN_NUMBER";
-        case TOKEN_ASSIGN:     return "TOKEN_ASSIGN";
-        case TOKEN_ADD:        return "TOKEN_ADD";
-        case TOKEN_SUB:        return "TOKEN_SUB";
-        case TOKEN_MUL:        return "TOKEN_MUL";
-        case TOKEN_DIV:        return "TOKEN_DIV";
-        case TOKEN_LPAREN:     return "TOKEN_LPAREN";
-        case TOKEN_RPAREN:     return "TOKEN_RPARE";
-        case TOKEN_SEMICOLON:  return "TOKEN_SEMICOLON";
+        case TOKEN_IDENTIFIER:  return "TOKEN_IDENTIFIER";
+        case TOKEN_NUMBER:      return "TOKEN_NUMBER";
+        case TOKEN_ASSIGNMENT:  return "TOKEN_ASSIGNMENT";
+        case TOKEN_ADD:         return "TOKEN_ADD";
+        case TOKEN_SUB:         return "TOKEN_SUB";
+        case TOKEN_MUL:         return "TOKEN_MUL";
+        case TOKEN_DIV:         return "TOKEN_DIV";
+        case TOKEN_LPAREN:      return "TOKEN_LPAREN";
+        case TOKEN_RPAREN:      return "TOKEN_RPARE";
+        case TOKEN_SEMICOLON:   return "TOKEN_SEMICOLON";
         default: break;
     }
     assert(false && "Unreachable");
@@ -100,11 +180,19 @@ void tokens_push(Tokens *tokens, const Token *token)
     memmove(tokens->arr + tokens->count++, token, sizeof(*token));
 }
 
-const char *shift_args(int *argc, char ***argv)
+Token *tokens_peek(const TokensView *tokens)
 {
-    assert(*argc > 0);
-    (*argc)--;
-    return *((*argv)++);
+    if (tokens->count == 0) return NULL;
+    return &tokens->arr[0];
+}
+
+Token *tokens_chop(TokensView *tokens)
+{
+    assert(tokens->count > 0);
+    Token *token = &tokens->arr[tokens->count];
+    tokens->arr++;
+    tokens->count--;
+    return token;
 }
 
 void trim_spaces(const char **buffer)
@@ -156,7 +244,6 @@ void tokenize_line(StringView line, int line_number, const char *filename, Token
     while (trim_spaces(&cur), (c = *cur) != '\0') {
         memset(&token.value, 0, sizeof(token.value));
         token.col = cur - line_buffer + 1;
-        // printf("Lexing |%c|\n", c);
         switch (c) {
             case '+': token.type = TOKEN_ADD;       cur++; break;
             case '-': token.type = TOKEN_SUB;       cur++; break;
@@ -167,7 +254,7 @@ void tokenize_line(StringView line, int line_number, const char *filename, Token
             case ';': token.type = TOKEN_SEMICOLON; cur++; break;
             case ':':
                 char next = *(cur + 1);
-                if (next == '=') token.type = TOKEN_ASSIGN;
+                if (next == '=') token.type = TOKEN_ASSIGNMENT;
                 else error_at(token, line_buffer,
                               "Only assignment token (`:=`) can start with `:`");
                 cur += 2;
@@ -186,7 +273,7 @@ void tokenize_line(StringView line, int line_number, const char *filename, Token
                 } else {
                     const char *end_ptr;
                     if (!tokenize_number(cur, &end_ptr))
-                        error_at(token, line_buffer, "Unknown syntax");
+                        error_at(token, line_buffer, "Illegal token");
                     errno = 0;
                     char *end_ptr2;
                     double num = strtod(cur, &end_ptr2);
@@ -222,6 +309,231 @@ void tokenize(const char *buffer, const char *filename, Tokens *out_tokens)
     }
 }
 
+void print_token(const Token *token)
+{
+    static char fbuffer[max(MAX_IDENTIFIER_LENGTH, MAX_NUMBER_LENGTH) + 1] = {0};
+    memset(fbuffer, 0, sizeof(fbuffer));
+    if (token->type == TOKEN_IDENTIFIER) {
+        fbuffer[0] = ' ';
+        memmove(fbuffer + 1, token->value.identifier, MAX_IDENTIFIER_LENGTH);
+    } else if (token->type == TOKEN_NUMBER) {
+        sprintf(fbuffer, " %g", token->value.number);
+    }
+    printf("[%s%s]\n", token_type_to_cstr(token->type), fbuffer);
+}
+
+void print_tokens(const Tokens *tokens)
+{
+    for (size_t i = 0; i < tokens->count; i++) {
+        print_token(&tokens->arr[i]);
+    }
+}
+
+bool expect_token_type(TokensView *tokens, TokenType type, const Token **out_token)
+{
+    const Token *cur_token = tokens_peek(tokens);
+    if (cur_token == NULL || cur_token->type != type) return false;
+    tokens_chop(tokens);
+    if (out_token != NULL) *out_token = cur_token;
+    return true;
+}
+
+bool parse_expression(TokensView *tokens, NodeExpression *out_expression);
+
+bool parse_factor(TokensView *tokens, NodeFactor *out_factor)
+{
+    printf("Parsing factor ");
+    print_token(tokens_peek(tokens));
+    if (expect_token_type(tokens, TOKEN_NUMBER, &out_factor->value.number)) {
+        out_factor->type = FACTOR_NUMBER;
+        return true;
+    }
+
+    if (expect_token_type(tokens, TOKEN_IDENTIFIER, &out_factor->value.identifier)) {
+        out_factor->type = FACTOR_IDENTIFIER;
+        return true;
+    }
+
+    if (!expect_token_type(tokens, TOKEN_LPAREN, NULL)) return false;
+    NodeExpression expression = {0};
+    if (!parse_expression(tokens, &expression)) return false;
+    if (!expect_token_type(tokens, TOKEN_RPAREN, NULL)) return false;
+
+    NodeExpression *expression_mem = malloc(sizeof(expression));
+    *expression_mem = expression;
+    out_factor->type = FACTOR_EXPRESSION;
+    out_factor->value.expression = expression_mem;
+    return true;
+}
+
+bool parse_term(TokensView *tokens, NodeTerm *out_term)
+{
+    printf("Parsing term ");
+    print_token(tokens_peek(tokens));
+    NodeFactor factor = {0};
+    if (parse_factor(tokens, &factor)) {
+        NodeFactor *factor_mem = malloc(sizeof(factor));
+        *factor_mem = factor;
+        out_term->type = TERM_FACTOR;
+        out_term->value.factor = factor_mem;
+        return true;
+    }
+
+    NodeTerm term = {0};
+    if (!parse_term(tokens, &term)) return false;
+
+    if (expect_token_type(tokens, TOKEN_MUL, NULL)) {
+        if (!parse_factor(tokens, &factor)) return false;
+
+        NodeTerm *term_mem = malloc(sizeof(term));
+        *term_mem = term;
+        NodeFactor *factor_mem = malloc(sizeof(factor));
+        *factor_mem = factor;
+
+        out_term->value.multiplication.left = term_mem;
+        out_term->value.multiplication.right = factor_mem;
+        out_term->type = TERM_MULTIPLICATION;
+        return true;
+    }
+
+    if (expect_token_type(tokens, TOKEN_DIV, NULL)) {
+        if (!parse_factor(tokens, &factor)) return false;
+
+        NodeTerm *term_mem = malloc(sizeof(term));
+        *term_mem = term;
+        NodeFactor *factor_mem = malloc(sizeof(factor));
+        *factor_mem = factor;
+
+        out_term->value.division.left = term_mem;
+        out_term->value.division.right = factor_mem;
+        out_term->type = TERM_DIVISION;
+        return true;
+    }
+
+    return false;
+}
+
+bool parse_expression(TokensView *tokens, NodeExpression *out_expression)
+{
+    printf("Parsing expression ");
+    print_token(tokens_peek(tokens));
+    NodeTerm term = {0};
+    if (parse_term(tokens, &term)) {
+        NodeTerm *term_mem = malloc(sizeof(term));
+        *term_mem = term;
+        out_expression->type = EXPRESSION_TERM;
+        out_expression->value.term = term_mem;
+        return true;
+    }
+
+    NodeExpression expression = {0};
+    if (!parse_expression(tokens, &expression)) return false;
+
+    if (expect_token_type(tokens, TOKEN_ADD, NULL)) {
+        if (!parse_term(tokens, &term)) return false;
+
+        NodeExpression *expression_mem = malloc(sizeof(expression));
+        *expression_mem = expression;
+        NodeTerm *term_mem = malloc(sizeof(term));
+        *term_mem = term;
+
+        out_expression->value.addition.left = expression_mem;
+        out_expression->value.addition.right = term_mem;
+        out_expression->type = EXPRESSION_ADDITION;
+        return true;
+    }
+
+    if (expect_token_type(tokens, TOKEN_SUB, NULL)) {
+        if (!parse_term(tokens, &term)) return false;
+
+        NodeExpression *expression_mem = malloc(sizeof(expression));
+        *expression_mem = expression;
+        NodeTerm *term_mem = malloc(sizeof(term));
+        *term_mem = term;
+
+        out_expression->value.addition.left = expression_mem;
+        out_expression->value.addition.right = term_mem;
+        out_expression->type = EXPRESSION_SUBTRACTION;
+        return true;
+    }
+
+    return false;
+}
+
+bool parse_assignment(TokensView *tokens, NodeAssignment *out_assignment)
+{
+    printf("Parsing assignment ");
+    print_token(tokens_peek(tokens));
+    if (!expect_token_type(tokens, TOKEN_IDENTIFIER, &out_assignment->identifier)) return false;
+    if (!expect_token_type(tokens, TOKEN_ASSIGNMENT, NULL)) return false;
+
+    NodeExpression expression = {0};
+    if (!parse_expression(tokens, &expression)) return false;
+    if (!expect_token_type(tokens, TOKEN_SEMICOLON, NULL)) return false;
+
+    NodeExpression *expression_mem = malloc(sizeof(expression));
+    *expression_mem = expression;
+    out_assignment->expression = expression_mem;
+    return true;
+}
+
+bool parse_statement(TokensView *tokens, NodeStatement *out_statement)
+{
+    printf("Parsing statement ");
+    print_token(tokens_peek(tokens));
+
+    TokensView tokens_copy = *tokens;
+
+    NodeExpression expression = {0};
+    if (parse_expression(tokens, &expression) &&
+        expect_token_type(tokens, TOKEN_SEMICOLON, NULL)) {
+        NodeExpression *expression_mem = malloc(sizeof(expression));
+        *expression_mem = expression;
+        out_statement->type = STATEMENT_EXPRESSION;
+        out_statement->value.expression = expression_mem;
+        return true;
+    }
+    *tokens = tokens_copy;
+
+    NodeAssignment assignment = {0};
+    if (parse_assignment(tokens, &assignment)) {
+        NodeAssignment *assignment_mem = malloc(sizeof(assignment));
+        *assignment_mem = assignment;
+        out_statement->type = STATEMENT_ASSIGNMENT;
+        out_statement->value.assignment = assignment_mem;
+        return true;
+    }
+
+    return false;
+}
+
+bool parse_program(const Tokens *tokens, NodeProgram **out_program)
+{
+    TokensView tokens_left;
+    tokens_left.arr = tokens->arr;
+    tokens_left.count = tokens->count;
+
+    NodeStatement statement = {0};
+    while (parse_statement(&tokens_left, &statement)) {
+        (*out_program)->statement = statement;
+
+        NodeProgram *next = malloc(sizeof(*next));
+        memset(next, 0, sizeof(*next));
+
+        (*out_program)->next = next;
+        *out_program = next;
+    }
+
+    return tokens_left.count == 0;
+}
+
+const char *shift_args(int *argc, char ***argv)
+{
+    assert(*argc > 0);
+    (*argc)--;
+    return *((*argv)++);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) error("No input provided\n");
@@ -254,18 +566,10 @@ int main(int argc, char **argv)
     Tokens tokens = {0};
     tokenize(buffer, filename, &tokens);
 
-    char fbuffer[max(MAX_IDENTIFIER_LENGTH, MAX_NUMBER_LENGTH) + 1] = {0};
-    for (size_t i = 0; i < tokens.count; i++) {
-        Token token = tokens.arr[i];
-        memset(fbuffer, 0, sizeof(fbuffer));
-        if (token.type == TOKEN_IDENTIFIER) {
-            fbuffer[0] = ' ';
-            memmove(fbuffer + 1, token.value.identifier, MAX_IDENTIFIER_LENGTH);
-        } else if (token.type == TOKEN_NUMBER) {
-            sprintf(fbuffer, " %g", token.value.number);
-        }
-        printf("[%s%s]\n", token_type_to_cstr(token.type), fbuffer);
-    }
+    NodeProgram *program = malloc(sizeof(*program));
+    memset(program, 0, sizeof(*program));
+    if (parse_program(&tokens, &program)) printf("OK!\n");
+    else printf("FAIL!\n");
 
     fclose(file);
     return 0;
