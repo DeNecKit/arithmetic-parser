@@ -6,11 +6,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <regex.h>
 
 #define MAX_IDENTIFIER_LENGTH 32
 #define MAX_NUMBER_LENGTH 32
 #define TOKENS_DEFAULT_SIZE 1024
+#define REGION_DEFAULT_SIZE 4096
 
 #define max(a, b) ((a) > (b) ? (a) : (b))
 
@@ -36,6 +36,23 @@ typedef struct {
     const char *data;
     size_t size;
 } StringView;
+
+typedef struct Region {
+    void *data;
+    size_t size;
+    size_t count;
+    struct Region *next;
+} Region;
+
+typedef struct {
+    Region *start;
+    Region *end;
+} Arena;
+
+typedef struct {
+    Region *region;
+    size_t count;
+} ArenaSnapshot;
 
 typedef enum {
     TOKEN_IDENTIFIER,
@@ -84,68 +101,140 @@ typedef struct {
     union {
         const Token *number;
         const Token *identifier;
-        const NodeExpression *expression;
+        NodeExpression *expression;
     } value;
 } NodeFactor;
 
+typedef struct NodeTermTail {
+    enum { TERM_TAIL_MUL, TERM_TAIL_DIV, } type;
+    const Token *op;
+    NodeFactor *rhs;
+    struct NodeTermTail *tail;
+} NodeTermTail;
+
 struct NodeTerm {
-    enum {
-        TERM_MULTIPLICATION,
-        TERM_DIVISION,
-        TERM_FACTOR,
-    } type;
-    union {
-        struct {
-            const NodeTerm *left;
-            const NodeFactor *right;
-        } multiplication;
-        struct {
-            const NodeTerm *left;
-            const NodeFactor *right;
-        } division;
-        NodeFactor *factor;
-    } value;
+    NodeFactor *lhs;
+    NodeTermTail* tail;
 };
+
+typedef struct NodeExpressionTail {
+    enum { EXPRESSION_TAIL_ADD, EXPRESSION_TAIL_SUB, } type;
+    const Token *op;
+    NodeTerm *rhs;
+    struct NodeExpressionTail *tail;
+} NodeExpressionTail;
 
 struct NodeExpression {
-    enum {
-        EXPRESSION_ADDITION,
-        EXPRESSION_SUBTRACTION,
-        EXPRESSION_TERM,
-    } type;
-    union {
-        struct {
-            const NodeExpression *left;
-            const NodeTerm *right;
-        } addition;
-        struct {
-            const NodeExpression *left;
-            const NodeTerm *right;
-        } subtraction;
-        NodeTerm *term;
-    } value;
+    NodeTerm *lhs;
+    NodeExpressionTail *tail;
 };
 
 typedef struct {
-    const Token *identifier;
-    const NodeExpression *expression;
-} NodeAssignment;
-
-typedef struct {
     enum {
+        STATEMENT_NULL,
         STATEMENT_EXPRESSION,
         STATEMENT_ASSIGNMENT,
     } type;
     union {
         NodeExpression *expression;
-        NodeAssignment *assignment;
+        struct {
+            const Token *identifier;
+            NodeExpression *expression;
+        } assignment;
     } value;
 } NodeStatement;
 
 typedef struct NodeProgram {
     NodeStatement statement;
-    struct NodeProgram *next;
+    const struct NodeProgram *tail;
 } NodeProgram;
+
+typedef struct {
+    TokensView tokens;
+    Arena arena;
+} Parser;
+
+typedef struct {
+    TokensView tokens;
+    ArenaSnapshot arena_snapshot;
+} ParserSnapshot;
+
+Region *region_new(size_t size)
+{
+    size_t region_size = max(size + sizeof(Region), REGION_DEFAULT_SIZE);
+    Region *region = malloc(region_size);
+    *region = (Region){
+        .data = region + sizeof(*region),
+        .size = region_size
+    };
+    assert(region->count == 0);
+    assert(region->next == NULL);
+    return region;
+}
+
+void *arena_alloc(Arena *arena, size_t size)
+{
+    if (arena->end == NULL) {
+        assert(arena->start == NULL);
+        arena->end = region_new(size);
+        arena->start = arena->end;
+    } else if (arena->end->count + size > arena->end->size) {
+        assert(arena->end->next == NULL);
+        arena->end->next = region_new(size);
+        arena->end = arena->end->next;
+    }
+
+    void *result = (char*)arena->end->data + arena->end->count;
+    arena->end->count += size;
+    return result;
+}
+
+void arena_make_snapshot(const Arena *arena, ArenaSnapshot *out_snapshot)
+{
+    assert(out_snapshot != NULL);
+    ArenaSnapshot snapshot = {0};
+    if (arena->end != NULL) {
+        snapshot.region = arena->end;
+        snapshot.count = arena->end->count;
+    }
+    *out_snapshot = snapshot;
+}
+
+void regions_reset(Region *start)
+{
+    for (Region *region = start; region != NULL; region = region->next) {
+        region->count = 0;
+    }
+}
+
+void arena_reset(Arena *arena)
+{
+    regions_reset(arena->start);
+    arena->end = arena->start;
+}
+
+void arena_rewind(Arena *arena, const ArenaSnapshot *snapshot)
+{
+    if (snapshot->region == NULL) arena_reset(arena);
+    else {
+        arena->end = snapshot->region;
+        arena->end->count = snapshot->count;
+        regions_reset(arena->end->next);
+    }
+}
+
+void parser_make_snapshot(const Parser *parser, ParserSnapshot *out_snapshot)
+{
+    assert(out_snapshot != NULL);
+    arena_make_snapshot(&parser->arena, &out_snapshot->arena_snapshot);
+    out_snapshot->tokens = parser->tokens;
+}
+
+void parser_rewind(Parser *parser, const ParserSnapshot *snapshot)
+{
+    arena_rewind(&parser->arena, &snapshot->arena_snapshot);
+    parser->tokens = snapshot->tokens;
+}
 
 const char *token_type_to_cstr(TokenType token_type)
 {
@@ -158,7 +247,7 @@ const char *token_type_to_cstr(TokenType token_type)
         case TOKEN_MUL:         return "TOKEN_MUL";
         case TOKEN_DIV:         return "TOKEN_DIV";
         case TOKEN_LPAREN:      return "TOKEN_LPAREN";
-        case TOKEN_RPAREN:      return "TOKEN_RPARE";
+        case TOKEN_RPAREN:      return "TOKEN_RPAREN";
         case TOKEN_SEMICOLON:   return "TOKEN_SEMICOLON";
         default: break;
     }
@@ -171,7 +260,7 @@ void tokens_reserve(Tokens *tokens, size_t expected_size)
     if (tokens->size >= expected_size) return;
     if (tokens->size == 0) tokens->size = TOKENS_DEFAULT_SIZE;
     else tokens->size *= 2;
-    tokens->arr = realloc(tokens->arr, tokens->size);
+    tokens->arr = realloc(tokens->arr, tokens->size * sizeof(Token));
 }
 
 void tokens_push(Tokens *tokens, const Token *token)
@@ -202,13 +291,17 @@ void trim_spaces(const char **buffer)
 
 bool tokenize_number(const char *start, const char **end)
 {
+    assert(end != NULL);
     const char *start_copy = start;
     if (*start == '\0') return false;
     if (*start == '-') start++;
     if (*start == '\0') return false;
     bool whole_part = isdigit(*start);
     while (isdigit(*start)) start++;
-    if (*start == '\0') return whole_part;
+    if (*start == '\0') {
+        *end = start;
+        return *end > start_copy && whole_part;
+    }
     if (*start == '.') {
         start++;
         if (!whole_part && !isdigit(*start)) return false;
@@ -216,7 +309,7 @@ bool tokenize_number(const char *start, const char **end)
     }
     if (*start == '\0') {
         *end = start;
-        return true;
+        return *end > start_copy;
     }
     if (*start == 'e') {
         start++;
@@ -246,20 +339,26 @@ void tokenize_line(StringView line, int line_number, const char *filename, Token
         token.col = cur - line_buffer + 1;
         switch (c) {
             case '+': token.type = TOKEN_ADD;       cur++; break;
-            case '-': token.type = TOKEN_SUB;       cur++; break;
+            case '-': {
+                char next = *(cur + 1);
+                if (isdigit(next) || next == '.') goto number;
+                token.type = TOKEN_SUB;       cur++; break;
+            }
             case '*': token.type = TOKEN_MUL;       cur++; break;
             case '/': token.type = TOKEN_DIV;       cur++; break;
             case '(': token.type = TOKEN_LPAREN;    cur++; break;
             case ')': token.type = TOKEN_RPAREN;    cur++; break;
             case ';': token.type = TOKEN_SEMICOLON; cur++; break;
-            case ':':
+            case ':': {
                 char next = *(cur + 1);
                 if (next == '=') token.type = TOKEN_ASSIGNMENT;
                 else error_at(token, line_buffer,
                               "Only assignment token (`:=`) can start with `:`");
                 cur += 2;
                 break;
+            }
             default:
+number:
                 if (isalpha(c) || c == '_') {
                     int count = 0;
                     memset(token.value.identifier, 0, sizeof(token.value.identifier));
@@ -327,6 +426,7 @@ void print_tokens(const Tokens *tokens)
     for (size_t i = 0; i < tokens->count; i++) {
         print_token(&tokens->arr[i]);
     }
+    putchar('\n');
 }
 
 bool expect_token_type(TokensView *tokens, TokenType type, const Token **out_token)
@@ -338,193 +438,320 @@ bool expect_token_type(TokensView *tokens, TokenType type, const Token **out_tok
     return true;
 }
 
-bool parse_expression(TokensView *tokens, NodeExpression *out_expression);
+bool parse_expression(Parser *parser, NodeExpression *out_expression);
 
-bool parse_factor(TokensView *tokens, NodeFactor *out_factor)
+bool parse_factor(Parser *parser, NodeFactor *out_factor)
 {
-    printf("Parsing factor ");
-    print_token(tokens_peek(tokens));
-    if (expect_token_type(tokens, TOKEN_NUMBER, &out_factor->value.number)) {
+    ParserSnapshot snapshot = {0};
+    parser_make_snapshot(parser, &snapshot);
+
+    if (expect_token_type(&parser->tokens, TOKEN_NUMBER, &out_factor->value.number)) {
         out_factor->type = FACTOR_NUMBER;
         return true;
     }
 
-    if (expect_token_type(tokens, TOKEN_IDENTIFIER, &out_factor->value.identifier)) {
+    if (expect_token_type(&parser->tokens, TOKEN_IDENTIFIER, &out_factor->value.identifier)) {
         out_factor->type = FACTOR_IDENTIFIER;
         return true;
     }
 
-    if (!expect_token_type(tokens, TOKEN_LPAREN, NULL)) return false;
+    if (!expect_token_type(&parser->tokens, TOKEN_LPAREN, NULL)) return false;
     NodeExpression expression = {0};
-    if (!parse_expression(tokens, &expression)) return false;
-    if (!expect_token_type(tokens, TOKEN_RPAREN, NULL)) return false;
+    if (!parse_expression(parser, &expression)) goto fail;
+    if (!expect_token_type(&parser->tokens, TOKEN_RPAREN, NULL)) goto fail;
 
-    NodeExpression *expression_mem = malloc(sizeof(expression));
-    *expression_mem = expression;
     out_factor->type = FACTOR_EXPRESSION;
-    out_factor->value.expression = expression_mem;
+    out_factor->value.expression = arena_alloc(&parser->arena, sizeof(expression));
+    *out_factor->value.expression = expression;
     return true;
+
+fail:
+    parser_rewind(parser, &snapshot);
+    return false;
 }
 
-bool parse_term(TokensView *tokens, NodeTerm *out_term)
+bool parse_term_tail(Parser *parser, NodeTermTail *out_term_tail)
 {
-    printf("Parsing term ");
-    print_token(tokens_peek(tokens));
+    ParserSnapshot snapshot = {0};
+    parser_make_snapshot(parser, &snapshot);
+
+    if (!expect_token_type(&parser->tokens, TOKEN_MUL, &out_term_tail->op) &&
+        !expect_token_type(&parser->tokens, TOKEN_DIV, &out_term_tail->op)) return false;
+
+    out_term_tail->type = out_term_tail->op->type == TOKEN_MUL ? TERM_TAIL_MUL : TERM_TAIL_DIV;
+
     NodeFactor factor = {0};
-    if (parse_factor(tokens, &factor)) {
-        NodeFactor *factor_mem = malloc(sizeof(factor));
-        *factor_mem = factor;
-        out_term->type = TERM_FACTOR;
-        out_term->value.factor = factor_mem;
-        return true;
-    }
+    if (!parse_factor(parser, &factor)) goto fail;
 
-    NodeTerm term = {0};
-    if (!parse_term(tokens, &term)) return false;
+    out_term_tail->rhs = arena_alloc(&parser->arena, sizeof(factor));
+    *out_term_tail->rhs = factor;
 
-    if (expect_token_type(tokens, TOKEN_MUL, NULL)) {
-        if (!parse_factor(tokens, &factor)) return false;
+    ParserSnapshot snapshot2 = {0};
+    parser_make_snapshot(parser, &snapshot2);
 
-        NodeTerm *term_mem = malloc(sizeof(term));
-        *term_mem = term;
-        NodeFactor *factor_mem = malloc(sizeof(factor));
-        *factor_mem = factor;
+    NodeTermTail tail = {0};
+    if (parse_term_tail(parser, &tail)) {
+        out_term_tail->tail = arena_alloc(&parser->arena, sizeof(tail));
+        *out_term_tail->tail = tail;
+    } else parser_rewind(parser, &snapshot2);
 
-        out_term->value.multiplication.left = term_mem;
-        out_term->value.multiplication.right = factor_mem;
-        out_term->type = TERM_MULTIPLICATION;
-        return true;
-    }
+    return true;
 
-    if (expect_token_type(tokens, TOKEN_DIV, NULL)) {
-        if (!parse_factor(tokens, &factor)) return false;
-
-        NodeTerm *term_mem = malloc(sizeof(term));
-        *term_mem = term;
-        NodeFactor *factor_mem = malloc(sizeof(factor));
-        *factor_mem = factor;
-
-        out_term->value.division.left = term_mem;
-        out_term->value.division.right = factor_mem;
-        out_term->type = TERM_DIVISION;
-        return true;
-    }
-
+fail:
+    parser_rewind(parser, &snapshot);
     return false;
 }
 
-bool parse_expression(TokensView *tokens, NodeExpression *out_expression)
+bool parse_term(Parser *parser, NodeTerm *out_term)
 {
-    printf("Parsing expression ");
-    print_token(tokens_peek(tokens));
-    NodeTerm term = {0};
-    if (parse_term(tokens, &term)) {
-        NodeTerm *term_mem = malloc(sizeof(term));
-        *term_mem = term;
-        out_expression->type = EXPRESSION_TERM;
-        out_expression->value.term = term_mem;
-        return true;
-    }
+    ParserSnapshot snapshot = {0};
+    parser_make_snapshot(parser, &snapshot);
 
-    NodeExpression expression = {0};
-    if (!parse_expression(tokens, &expression)) return false;
+    NodeFactor factor = {0};
+    if (!parse_factor(parser, &factor)) goto fail;
 
-    if (expect_token_type(tokens, TOKEN_ADD, NULL)) {
-        if (!parse_term(tokens, &term)) return false;
+    out_term->lhs = arena_alloc(&parser->arena, sizeof(factor));
+    *out_term->lhs = factor;
 
-        NodeExpression *expression_mem = malloc(sizeof(expression));
-        *expression_mem = expression;
-        NodeTerm *term_mem = malloc(sizeof(term));
-        *term_mem = term;
+    ParserSnapshot snapshot2 = {0};
+    parser_make_snapshot(parser, &snapshot2);
 
-        out_expression->value.addition.left = expression_mem;
-        out_expression->value.addition.right = term_mem;
-        out_expression->type = EXPRESSION_ADDITION;
-        return true;
-    }
+    NodeTermTail tail = {0};
+    if (parse_term_tail(parser, &tail)) {
+        out_term->tail = arena_alloc(&parser->arena, sizeof(tail));
+        *out_term->tail = tail;
+    } else parser_rewind(parser, &snapshot2);
 
-    if (expect_token_type(tokens, TOKEN_SUB, NULL)) {
-        if (!parse_term(tokens, &term)) return false;
+    return true;
 
-        NodeExpression *expression_mem = malloc(sizeof(expression));
-        *expression_mem = expression;
-        NodeTerm *term_mem = malloc(sizeof(term));
-        *term_mem = term;
-
-        out_expression->value.addition.left = expression_mem;
-        out_expression->value.addition.right = term_mem;
-        out_expression->type = EXPRESSION_SUBTRACTION;
-        return true;
-    }
-
+fail:
+    parser_rewind(parser, &snapshot);
     return false;
 }
 
-bool parse_assignment(TokensView *tokens, NodeAssignment *out_assignment)
+bool parse_expression_tail(Parser *parser, NodeExpressionTail *out_expression_tail)
 {
-    printf("Parsing assignment ");
-    print_token(tokens_peek(tokens));
-    if (!expect_token_type(tokens, TOKEN_IDENTIFIER, &out_assignment->identifier)) return false;
-    if (!expect_token_type(tokens, TOKEN_ASSIGNMENT, NULL)) return false;
+    ParserSnapshot snapshot = {0};
+    parser_make_snapshot(parser, &snapshot);
+
+    if (!expect_token_type(&parser->tokens, TOKEN_ADD, &out_expression_tail->op) &&
+        !expect_token_type(&parser->tokens, TOKEN_SUB, &out_expression_tail->op)) return false;
+
+    out_expression_tail->type = out_expression_tail->op->type == TOKEN_ADD ?
+        EXPRESSION_TAIL_ADD : EXPRESSION_TAIL_SUB;
+
+    NodeTerm term = {0};
+    if (!parse_term(parser, &term)) goto fail;
+
+    out_expression_tail->rhs = arena_alloc(&parser->arena, sizeof(term));
+    *out_expression_tail->rhs = term;
+
+    ParserSnapshot snapshot2 = {0};
+    parser_make_snapshot(parser, &snapshot2);
+
+    NodeExpressionTail tail = {0};
+    if (parse_expression_tail(parser, &tail)) {
+        out_expression_tail->tail = arena_alloc(&parser->arena, sizeof(tail));
+        *out_expression_tail->tail = tail;
+    } else parser_rewind(parser, &snapshot2);
+
+    return true;
+
+fail:
+    parser_rewind(parser, &snapshot);
+    return false;
+}
+
+bool parse_expression(Parser *parser, NodeExpression *out_expression)
+{
+    ParserSnapshot snapshot = {0};
+    parser_make_snapshot(parser, &snapshot);
+
+    NodeTerm term = {0};
+    if (!parse_term(parser, &term)) goto fail;
+
+    out_expression->lhs = arena_alloc(&parser->arena, sizeof(term));
+    *out_expression->lhs = term;
+
+    ParserSnapshot snapshot2 = {0};
+    parser_make_snapshot(parser, &snapshot2);
+
+    NodeExpressionTail tail = {0};
+    if (parse_expression_tail(parser, &tail)) {
+        out_expression->tail = arena_alloc(&parser->arena, sizeof(tail));
+        *out_expression->tail = tail;
+    } else parser_rewind(parser, &snapshot2);
+
+    return true;
+
+fail:
+    parser_rewind(parser, &snapshot);
+    return false;
+}
+
+bool parse_assignment(Parser *parser, NodeStatement *out_statement)
+{
+    ParserSnapshot snapshot = {0};
+    parser_make_snapshot(parser, &snapshot);
+
+    if (!expect_token_type(&parser->tokens, TOKEN_IDENTIFIER,
+        &out_statement->value.assignment.identifier)) goto fail;
+    if (!expect_token_type(&parser->tokens, TOKEN_ASSIGNMENT, NULL)) goto fail;
 
     NodeExpression expression = {0};
-    if (!parse_expression(tokens, &expression)) return false;
-    if (!expect_token_type(tokens, TOKEN_SEMICOLON, NULL)) return false;
+    if (!parse_expression(parser, &expression)) goto fail;
+    if (!expect_token_type(&parser->tokens, TOKEN_SEMICOLON, NULL)) goto fail;
 
-    NodeExpression *expression_mem = malloc(sizeof(expression));
-    *expression_mem = expression;
-    out_assignment->expression = expression_mem;
+    out_statement->type = STATEMENT_ASSIGNMENT;
+    out_statement->value.assignment.expression = arena_alloc(&parser->arena, sizeof(expression));
+    *out_statement->value.assignment.expression = expression;
+    return true;
+
+fail:
+    parser_rewind(parser, &snapshot);
+    return false;
+}
+
+bool parse_statement(Parser *parser, NodeStatement *out_statement)
+{
+    if (parser->tokens.count == 0) return false;
+
+    ParserSnapshot snapshot = {0};
+    parser_make_snapshot(parser, &snapshot);
+
+    if (parse_assignment(parser, out_statement)) return true;
+    parser_rewind(parser, &snapshot);
+
+    NodeExpression expression = {0};
+    if (!parse_expression(parser, &expression)) return false;
+    if (!expect_token_type(&parser->tokens, TOKEN_SEMICOLON, NULL)) return false;
+
+    out_statement->type = STATEMENT_EXPRESSION;
+    out_statement->value.expression = arena_alloc(&parser->arena, sizeof(expression));
+    *out_statement->value.expression = expression;
+
     return true;
 }
 
-bool parse_statement(TokensView *tokens, NodeStatement *out_statement)
+bool parse_program(const Tokens *tokens, NodeProgram **out_program, Parser *parser)
 {
-    printf("Parsing statement ");
-    print_token(tokens_peek(tokens));
+    *out_program = arena_alloc(&parser->arena, sizeof(**out_program));
+    memset(*out_program, 0, sizeof(**out_program));
 
-    TokensView tokens_copy = *tokens;
+    NodeProgram *program = *out_program;
 
-    NodeExpression expression = {0};
-    if (parse_expression(tokens, &expression) &&
-        expect_token_type(tokens, TOKEN_SEMICOLON, NULL)) {
-        NodeExpression *expression_mem = malloc(sizeof(expression));
-        *expression_mem = expression;
-        out_statement->type = STATEMENT_EXPRESSION;
-        out_statement->value.expression = expression_mem;
-        return true;
-    }
-    *tokens = tokens_copy;
-
-    NodeAssignment assignment = {0};
-    if (parse_assignment(tokens, &assignment)) {
-        NodeAssignment *assignment_mem = malloc(sizeof(assignment));
-        *assignment_mem = assignment;
-        out_statement->type = STATEMENT_ASSIGNMENT;
-        out_statement->value.assignment = assignment_mem;
-        return true;
-    }
-
-    return false;
-}
-
-bool parse_program(const Tokens *tokens, NodeProgram **out_program)
-{
-    TokensView tokens_left;
-    tokens_left.arr = tokens->arr;
-    tokens_left.count = tokens->count;
+    parser->tokens.arr = tokens->arr;
+    parser->tokens.count = tokens->count;
 
     NodeStatement statement = {0};
-    while (parse_statement(&tokens_left, &statement)) {
-        (*out_program)->statement = statement;
+    while (parse_statement(parser, &statement)) {
+        program->statement = statement;
 
-        NodeProgram *next = malloc(sizeof(*next));
-        memset(next, 0, sizeof(*next));
+        NodeProgram *tail = arena_alloc(&parser->arena, sizeof(*tail));
+        memset(tail, 0, sizeof(*tail));
 
-        (*out_program)->next = next;
-        *out_program = next;
+        program->tail = tail;
+        program = tail;
     }
 
-    return tokens_left.count == 0;
+    return parser->tokens.count == 0;
+}
+
+void print_indent(int indent)
+{
+    for (int i = 0; i < indent; i++) printf("  ");
+}
+
+#define print_with_indent(indent, ...) (print_indent(indent), printf(__VA_ARGS__))
+
+void print_expression(const NodeExpression *expression, int indent);
+
+void print_factor(const NodeFactor *factor, int indent)
+{
+    print_with_indent(indent, "(FACTOR\n");
+    switch (factor->type) {
+        case FACTOR_NUMBER:
+            print_indent(indent + 1);
+            print_token(factor->value.number);
+            break;
+        case FACTOR_IDENTIFIER:
+            print_indent(indent + 1);
+            print_token(factor->value.identifier);
+            break;
+        case FACTOR_EXPRESSION:
+            print_expression(factor->value.expression, indent + 1);
+            break;
+        default:
+            break;
+    }
+    print_with_indent(indent, ")\n");
+}
+
+void print_term_tail(const NodeTermTail *tail, int indent)
+{
+    switch (tail->type) {
+        case TERM_TAIL_MUL: print_with_indent(indent, "[*]\n"); break;
+        case TERM_TAIL_DIV: print_with_indent(indent, "[/]\n"); break;
+        default: assert(false && "Unreachable");
+    }
+    print_factor(tail->rhs, indent);
+    if (tail->tail != NULL) print_term_tail(tail->tail, indent);
+}
+
+void print_term(const NodeTerm *term, int indent)
+{
+    print_with_indent(indent, "(TERM\n");
+    print_factor(term->lhs, indent + 1);
+    if (term->tail != NULL) print_term_tail(term->tail, indent + 1);
+    print_with_indent(indent, ")\n");
+}
+
+void print_expression_tail(const NodeExpressionTail *tail, int indent)
+{
+    switch (tail->type) {
+        case EXPRESSION_TAIL_ADD: print_with_indent(indent, "[+]\n"); break;
+        case EXPRESSION_TAIL_SUB: print_with_indent(indent, "[-]\n"); break;
+        default: assert(false && "Unreachable");
+    }
+    print_term(tail->rhs, indent);
+    if (tail->tail != NULL) print_expression_tail(tail->tail, indent);
+}
+
+void print_expression(const NodeExpression *expression, int indent)
+{
+    print_with_indent(indent, "(EXPRESSION\n");
+    print_term(expression->lhs, indent + 1);
+    if (expression->tail != NULL) print_expression_tail(expression->tail, indent + 1);
+    print_with_indent(indent, ")\n");
+}
+
+void print_statement(const NodeStatement *statement)
+{
+    switch (statement->type) {
+        case STATEMENT_NULL: break;
+        case STATEMENT_ASSIGNMENT:
+            print_with_indent(1, "(ASSIGNMENT\n");
+            print_indent(2);
+            print_token(statement->value.assignment.identifier);
+            print_expression(statement->value.assignment.expression, 2);
+            print_with_indent(1, ")\n");
+            break;
+        case STATEMENT_EXPRESSION:
+            print_expression(statement->value.expression, 1);
+            break;
+        default: assert(false && "Unreachable");
+    }
+}
+
+void print_program(const NodeProgram *program)
+{
+    printf("(PROGRAM\n\n");
+    while (program->statement.type != STATEMENT_NULL) {
+        print_statement(&program->statement);
+        putchar('\n');
+        program = program->tail;
+    }
+    printf(")\n");
 }
 
 const char *shift_args(int *argc, char ***argv)
@@ -563,14 +790,18 @@ int main(int argc, char **argv)
               filename, strerror(errno));
     }
 
+    fclose(file);
+
     Tokens tokens = {0};
     tokenize(buffer, filename, &tokens);
+    print_tokens(&tokens);
 
-    NodeProgram *program = malloc(sizeof(*program));
-    memset(program, 0, sizeof(*program));
-    if (parse_program(&tokens, &program)) printf("OK!\n");
-    else printf("FAIL!\n");
+    Parser parser = {0};
+    NodeProgram *program = NULL;
+    if (parse_program(&tokens, &program, &parser)) printf("PARSER OK!\n\n");
+    else printf("PARSER FAIL!\n\n");
 
-    fclose(file);
+    print_program(program);
+
     return 0;
 }
