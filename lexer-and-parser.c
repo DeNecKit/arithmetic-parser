@@ -281,7 +281,7 @@ void tokenize_line(StringView line, int line_number, const char *filename, Token
                         error_at(token, line_buffer, "Failed to parse number");
                     token.type = TOKEN_NUMBER;
                     token.value.number = num;
-                    cur = end_ptr + 1;
+                    cur = end_ptr;
                 }
                 break;
         }
